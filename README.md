@@ -4,14 +4,15 @@ A macOS menu bar app that clocks you in and out on freee HR (freee 人事労務)
 
 A personal hobby project, not made by or affiliated with freee K.K. Check that your company allows automatic clocking.
 
-<img src="docs/menu.png" width="283" alt="Menu: today is a work day, clocked in at 08:37, clocking out in 27 seconds with Clock now, Delay 10 min and Skip">
+<img src="docs/menu.png" width="284" alt="Menu: today is a work day, clocked in at 08:37, clock out at 18:24, with Clock out now and Settings">
 
 ## What it does
 
 - Working weekdays: clocks in between 08:15 and 09:00 and out between 18:00 and 19:00 (changeable in Settings).
+- Both times are picked at the start of the day and shown in the menu. Clock in now or Clock out now punches at once.
 - Skips holidays, days off, full-day leave and days you punched by hand. On partial leave it asks you to punch by hand.
 - Punches only if the Mac was used in the last 10 minutes; otherwise it waits for you, up to the end of the window.
-- 30 seconds before a punch, the icon flashes and the menu offers Clock now, Delay 10 min and Skip.
+- 30 seconds before a punch, the icon flashes and the menu offers Delay 10 min and Skip.
 - Late mode: if you were away for the whole clock-in window, it clocks in when you come back. On for clock in, off for clock out.
 
 <img src="docs/settings.png" width="400" alt="Settings window with clock in and clock out windows and late mode">
