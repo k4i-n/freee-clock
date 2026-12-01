@@ -2,8 +2,9 @@
 //
 //   freee bar             the menu bar app (launchd job local.freee-clock.bar). On working weekdays it clocks in and out
 //                         at a random time inside the windows set in Settings (default 08:15-09:00 and 18:00-19:00)
-//                         while the Mac is in use; in the last 30s the icon flashes and the menu offers
-//                         Clock now / Delay 10 min / Skip. The first start opens Setup to sign in to freee.
+//                         while the Mac is in use. Both times are picked at the start of the day and shown in the
+//                         menu, with Clock in now / Clock out now; in the last 30s the icon flashes and the menu
+//                         offers Delay 10 min / Skip. The first start opens Setup to sign in to freee.
 //   freee setup           open Setup in the running menu bar app
 //   freee status          read-only: who, today's day type, what can be punched now
 //   freee in | out        punch now
@@ -447,10 +448,11 @@ struct Plan {
     var end: Date  // give up after this: the window end, later after a Delay or once late
     var phase = Phase.checking
     var target = Date.distantFuture
-    var delayed = false
     var warned = false  // the 30s notice went out
     var late = false  // the window was missed; clocking when the Mac is next used
     var skipped = false
+    var punched: Date?  // shown until freee lists the punch
+    var note: String?  // why it ended without a punch, for the menu
     var active: Bool { phase == .counting || phase == .waiting }
 }
 
@@ -575,14 +577,14 @@ final class Scheduler {
             switch r {
             case .failure(let e):
                 env.notify("auto \(name) failed: \(e)")
-                finish(kind)
+                finish(kind, "failed")
             case .success(let got):
                 let (wr, av) = got
                 if let why = dayBlock(wr, kind) {
                     skipDay(kind, why)
                 } else if av.baseDate != day {
                     env.notify(openShift(kind, av.baseDate))
-                    finish(kind)
+                    finish(kind, "shift open")
                 } else if !av.types.contains(kind.type) {
                     env.log("auto \(name): nothing to do, can punch only \(av.types)")
                     finish(kind)
@@ -606,7 +608,7 @@ final class Scheduler {
     func skipDay(_ kind: Kind, _ why: String) {
         let byHand = why.hasSuffix("by hand")
         (byHand ? env.notify : env.log)("auto \(kind.rawValue) skipped: \(why)")
-        finish(kind)
+        finish(kind, byHand ? "by hand" : nil)
     }
 
     // the latest a late clock in/out may happen: clock in not once clock out is due, clock out by midnight
@@ -631,35 +633,45 @@ final class Scheduler {
         env.notify("Late clock \(kind.rawValue) in 30s")
     }
 
-    func punch(_ kind: Kind) {
-        plans[kind]?.phase = .punching
-        let freee = env.freee, today = ymd(env.now()), name = kind.rawValue
+    // the automatic punch checks freee first; Clock now punches like `freee in/out` and lets freee decide
+    func punch(_ kind: Kind, manual: Bool = false) {
+        let freee = env.freee, day = ymd(env.now()), name = "\(manual ? "clock" : "auto") \(kind.rawValue)"
+        if plans[kind]?.day == day { plans[kind]?.phase = .punching }
         env.api({ () throws -> Outcome in
             let av = try freee.available()
-            if av.baseDate != today { return .notice(openShift(kind, av.baseDate)) }
-            if !av.types.contains(kind.type) { return .nothing }  // punched by hand meanwhile
+            if !manual && av.baseDate != day { return .notice(openShift(kind, av.baseDate)) }
+            if !manual && !av.types.contains(kind.type) { return .nothing }  // punched by hand meanwhile
             try freee.punch(kind.type, baseDate: av.baseDate)
             return .punched
         }) { [self] r in
+            var note: String?
             switch r {
             case .success(.punched):
-                env.notify("Clocked \(name) at \(fmt(env.now(), "HH:mm"))")
+                env.notify("Clocked \(kind.rawValue) at \(fmt(env.now(), "HH:mm"))")
                 onPunch()
-            case .success(.nothing): env.log("auto \(name): nothing to do, already punched")
-            case .success(.notice(let msg)): env.notify(msg)
-            case .failure(let e): env.notify("auto \(name) failed: \(e)")
+            case .success(.nothing): env.log("\(name): nothing to do, already punched")
+            case .success(.notice(let msg)):
+                env.notify(msg)
+                note = "shift open"
+            case .failure(let e):
+                env.notify("\(name) failed: \(e)")
+                note = "failed"
             }
-            guard plans[kind]?.day == today else { return }  // the day turned meanwhile
-            finish(kind)
+            guard plans[kind]?.day == day else { return }  // the day turned meanwhile
+            if case .success(.punched) = r { plans[kind]?.punched = env.now() }
+            finish(kind, note)
         }
     }
 
-    func finish(_ kind: Kind) { plans[kind]?.phase = .finished }
+    func finish(_ kind: Kind, _ note: String? = nil) {
+        plans[kind]?.phase = .finished
+        plans[kind]?.note = note
+    }
 
     func missed(_ kind: Kind) {
         env.notify("Not clocked \(kind.rawValue): Mac was asleep, off or idle \(hm(kind.window.start))-\(hm(kind.window.end)). "
                    + "Run `freee \(kind.rawValue)` if needed")
-        finish(kind)
+        finish(kind, "missed")
     }
 
     // after new settings or a sign-in: plan today again, except what is under way or was skipped
@@ -669,19 +681,26 @@ final class Scheduler {
         }
     }
 
-    // Clock now / Delay 10 min / Skip from the menu, applied to what the menu shows
+    // Clock in now / Clock out now from the menu, whatever was planned
+    func clockNow(_ kind: Kind) {
+        if let d = demo {
+            demo = nil
+            return env.notify("Demo: would clock \(d.kind.rawValue) now")
+        }
+        guard plans[kind]?.phase != .punching else { return }
+        env.log("clock \(kind.rawValue): now from the menu bar")
+        punch(kind, manual: true)
+    }
+
+    // Delay 10 min / Skip from the menu, applied to the countdown it shows
     func act(_ action: String) {
         if var d = demo {
             env.log("demo: \(action) from the menu bar")
             switch action {
             case "delay":
                 d.plan.target += delayStep
-                d.plan.delayed = true
                 d.plan.warned = false
                 demo = d
-            case "now":
-                demo = nil
-                env.notify("Demo: would clock \(d.kind.rawValue) now")
             default:
                 demo = nil
             }
@@ -690,29 +709,26 @@ final class Scheduler {
         guard let kind = Kind.allCases.first(where: { plans[$0]?.active == true }), var p = plans[kind] else { return }
         env.log("auto \(kind.rawValue): \(action) from the menu bar")
         switch action {
-        case "now":
-            punch(kind)
         case "delay" where p.phase == .counting:
             p.target += delayStep
             p.end = max(p.end, p.target + 60)
-            p.delayed = true
             p.warned = false
             plans[kind] = p
         case "skip":
             plans[kind]?.skipped = true
-            finish(kind)
+            finish(kind, "skipped")
         default:
             break
         }
     }
 
-    // what the menu shows under the separator: the demo, or a clock in/out within 30s, waiting or punching
+    // what the icon flashes for: the demo, or a clock in/out within 30s, waiting or punching
     func pending(_ now: Date) -> (kind: Kind, plan: Plan, demo: Bool)? {
         if let d = demo { return (d.kind, d.plan, true) }
         for kind in Kind.allCases {
             guard let p = plans[kind] else { continue }
             if p.phase == .waiting || p.phase == .punching
-                || (p.phase == .counting && (p.delayed || p.target.timeIntervalSince(now) <= showWithin)) {
+                || (p.phase == .counting && p.target.timeIntervalSince(now) <= showWithin) {
                 return (kind, p, false)
             }
         }
@@ -1097,6 +1113,15 @@ let digits = NSFont.monospacedDigitSystemFont(ofSize: menuFont.pointSize, weight
 let punchNames: [String: (String, NSColor)] = [
     "clock_in": ("Clocked in", .systemGreen), "break_end": ("Back from break", .systemGreen),
     "break_begin": ("On break", .systemOrange), "clock_out": ("Clocked out", .systemGray)]
+let clockNowIcons: [Kind: String] = [.clockIn: "figure.walk.arrival", .clockOut: "figure.walk.departure"]
+
+// macOS 27 hides an app's own menu item images unless the item asks to show them
+func showIcon(_ m: NSMenuItem, _ symbol: String) {
+    m.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+    #if compiler(>=6.4)  // the macOS 27 SDK
+    if #available(macOS 27, *) { m.preferredImageVisibility = .visible }
+    #endif
+}
 let tabbed: NSParagraphStyle = {  // lines up the times after the punch names
     let p = NSMutableParagraphStyle()
     p.tabStops = [NSTextTab(textAlignment: .left, location: 130)]
@@ -1105,12 +1130,51 @@ let tabbed: NSParagraphStyle = {  // lines up the times after the punch names
 
 func mmss(_ s: Int) -> String { String(format: "%02d:%02d", s / 60, s % 60) }
 
-// a menu line with a dot in front; a clear dot keeps lines without one aligned
-func line(_ text: String, dot: NSColor = .clear, font: NSFont = menuFont) -> NSAttributedString {
+// a symbol for the front of a menu line, built once: InfoLine compares lines and attachments compare by identity
+func lineIcon(_ symbol: String) -> NSAttributedString {
+    let look = NSImage.SymbolConfiguration(pointSize: menuFont.pointSize, weight: .regular).applying(.init(paletteColors: [.labelColor]))
+    let a = NSTextAttachment()
+    a.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?.withSymbolConfiguration(look)
+    let size = a.image?.size ?? .zero
+    a.bounds = NSRect(x: 0, y: (menuFont.capHeight - size.height) / 2, width: size.width, height: size.height)
+    return NSAttributedString(attachment: a)
+}
+
+let dayIcon = lineIcon("calendar")
+
+// a menu line with a dot or an icon in front; a clear dot keeps lines without one aligned
+func line(_ text: String, dot: NSColor = .clear, icon: NSAttributedString? = nil, font: NSFont = menuFont) -> NSAttributedString {
     let s = NSMutableAttributedString(string: "● ", attributes: [.font: font, .foregroundColor: dot])
+    if let icon { s.replaceCharacters(in: NSRange(location: 0, length: 1), with: icon) }
     s.append(NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: NSColor.labelColor]))
     s.addAttribute(.paragraphStyle, value: tabbed, range: NSRange(location: 0, length: s.length))
     return s
+}
+
+// a clock in/out line until freee lists its punch: the time picked, the countdown, or why it did not punch
+func planLine(_ kind: Kind, _ p: Plan, _ now: Date, demo: Bool = false) -> NSAttributedString? {
+    let doing = (demo ? "Demo: " : "") + "Clocking \(kind.rawValue)"
+    let secs = p.target.timeIntervalSince(now)
+    switch p.phase {
+    case .waiting:
+        return line("\(doing)\twaiting for you", dot: .systemRed)
+    case .punching:
+        return line("\(doing)...", dot: .systemRed)
+    case .counting where demo || secs <= showWithin:
+        return line(Int(secs) > 0 ? "\(doing)\t\(mmss(Int(secs)))" : "\(doing)...", dot: .systemRed, font: digits)
+    case .finished:
+        if let t = p.punched, let n = punchNames[kind.type] { return line("\(n.0)\t\(fmt(t, "HH:mm"))", dot: n.1) }
+        return p.note.map { line("Clock \(kind.rawValue)\t\($0)", dot: p.skipped ? .systemGray : .systemOrange) }
+    default:
+        return line("Clock \(kind.rawValue) at\t\(p.target == .distantFuture ? "..." : fmt(p.target, "HH:mm"))")
+    }
+}
+
+// what Clock now punches: clock out while a shift is open, else clock in until today's clock out
+func clockNowKind(_ types: [String], _ punches: [Punch]) -> Kind? {
+    if types.contains(Kind.clockOut.type) { return .clockOut }
+    if types.contains(Kind.clockIn.type) && !punches.contains(where: { $0.type == Kind.clockOut.type }) { return .clockIn }
+    return nil
 }
 
 // an information line in the menu: a plain label in a custom view, so it is neither greyed out
@@ -1143,8 +1207,8 @@ struct Status {
     var day = ""  // the date it is for; a new date starts empty
     var label: String?
     var punches: [Punch] = []
+    var types: [String] = []  // what freee lets you punch now
     var error: String?
-    var loaded = false
     var updated = Date.distantPast
 }
 
@@ -1153,11 +1217,13 @@ final class Bar: NSObject, NSMenuDelegate {
     let scheduler: Scheduler
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     let menu = NSMenu()
-    let today = InfoLine(), sep = NSMenuItem.separator(), pending = InfoLine()
+    let today = InfoLine()
     var punchLines: [InfoLine] = []
-    let actions = [("Clock now", "now"), ("Delay 10 min", "delay"), ("Skip", "skip")].map { title, action in
+    let clockNowItem = NSMenuItem(title: "", action: #selector(Bar.clockNow(_:)), keyEquivalent: "")
+    let actions = [("Delay 10 min", "delay", "goforward.10"), ("Skip", "skip", "forward.end")].map { title, action, icon in
         let m = NSMenuItem(title: title, action: #selector(Bar.act(_:)), keyEquivalent: "")
         m.representedObject = action
+        showIcon(m, icon)
         return m
     }
     let settingsItem = NSMenuItem(title: "Settings...", action: #selector(Bar.openSettings), keyEquivalent: ",")
@@ -1175,8 +1241,10 @@ final class Bar: NSObject, NSMenuDelegate {
         scheduler = Scheduler(env)
         super.init()
         menu.autoenablesItems = false
-        for m in [today.item, sep, pending.item] + actions + [NSMenuItem.separator(), settingsItem] { menu.addItem(m) }
-        for m in actions + [settingsItem] { m.target = self }
+        for m in [today.item, NSMenuItem.separator(), clockNowItem] + actions + [NSMenuItem.separator(), settingsItem] {
+            menu.addItem(m)
+        }
+        for m in [clockNowItem] + actions + [settingsItem] { m.target = self }
         menu.delegate = self
         item.menu = menu
         item.button?.image = icon
@@ -1226,15 +1294,15 @@ final class Bar: NSObject, NSMenuDelegate {
         if refreshing { return }
         refreshing = true
         let freee = env.freee, now = Date()
-        env.api({ try (dayLabel(freee.workRecord(now), now), freee.punches(now)) }) { [self] r in
+        env.api({ try (dayLabel(freee.workRecord(now), now), freee.punches(now), freee.available().types) }) { [self] r in
             refreshing = false
             guard status.day == ymd(now) else { return refresh() }  // the day turned meanwhile
-            status.loaded = true
             status.updated = Date()
             switch r {
             case .success(let got):
                 status.label = got.0
                 status.punches = got.1
+                status.types = got.2
                 status.error = nil
             case .failure(let e):
                 status.error = "\(e)"
@@ -1248,6 +1316,22 @@ final class Bar: NSObject, NSMenuDelegate {
     }
 
     // today's punch lines under the day line, one menu item each
+    // under the day line: the clock in, freee's punches, the clock out
+    func dayLines(_ now: Date) -> [NSAttributedString] {
+        let listed = Set(status.punches.map(\.type))
+        func planned(_ kind: Kind) -> NSAttributedString? {
+            if let d = scheduler.demo, d.kind == kind { return planLine(kind, d.plan, now, demo: true) }
+            guard !listed.contains(kind.type), let p = scheduler.plans[kind], p.day == ymd(now) else { return nil }
+            return planLine(kind, p, now)
+        }
+        let punches: [NSAttributedString?] = status.punches.map { p in
+            let (name, colour) = punchNames[p.type] ?? (p.type, .systemGray)
+            return line("\(name)\t\(fmt(p.at, "HH:mm"))", dot: colour)
+        }
+        let error = status.error.map { line("freee: \($0.prefix(70))", dot: .systemOrange) }
+        return ([error, planned(.clockIn)] + punches + [planned(.clockOut)]).compactMap { $0 }
+    }
+
     func showLines(_ texts: [NSAttributedString]) {
         while punchLines.count < texts.count {
             let l = InfoLine()
@@ -1267,44 +1351,34 @@ final class Bar: NSObject, NSMenuDelegate {
             status = Status(day: ymd(now))
             refresh()
         }
-        today.set(line("\(fmt(now, "MM-dd")): \(status.label ?? "...")"))
-        if let err = status.error {
-            showLines([line("freee: \(err.prefix(70))", dot: .systemOrange)])
-        } else if !status.loaded || status.punches.isEmpty {
-            showLines([line(status.loaded ? "No punches today" : "Loading...", dot: .systemGray)])
-        } else {
-            showLines(status.punches.map { p in
-                let (name, colour) = punchNames[p.type] ?? (p.type, .systemGray)
-                return line("\(name)\t\(fmt(p.at, "HH:mm"))", dot: colour)
-            })
+        today.set(line("\(fmt(now, "MM-dd")): \(status.label ?? "...")", icon: dayIcon))
+        showLines(dayLines(now))
+
+        let kind = scheduler.demo?.kind ?? clockNowKind(status.types, status.punches)
+        let title = kind.map { "Clock \($0.rawValue) now" } ?? "Clock now"
+        if clockNowItem.title != title {
+            clockNowItem.title = title
+            showIcon(clockNowItem, kind.flatMap { clockNowIcons[$0] } ?? "clock")
         }
+        clockNowItem.representedObject = kind?.rawValue
+        clockNowItem.isEnabled = kind.map { scheduler.plans[$0]?.phase != .punching } ?? false
 
         let p = scheduler.pending(now)
-        var text = "", acting = false, waiting = false
+        var acting = false, waiting = false
         if let p {
-            let verb = (p.demo ? "Demo: " : "") + (p.kind == .clockIn ? "Clocking in" : "Clocking out")
-            let left = Int(p.plan.target.timeIntervalSince(now))
-            switch p.plan.phase {
-            case .waiting:
-                text = "\(verb): waiting for you"
-                acting = true
-                waiting = true
-            case .counting where left > 0:
-                text = "\(verb) \(mmss(left))"
-                acting = true
-            default:
-                text = "\(verb)..."
-            }
+            waiting = p.plan.phase == .waiting
+            acting = waiting || (p.plan.phase == .counting && p.plan.target > now)
         }
-        pending.set(line(text, dot: .systemRed, font: digits))
-        sep.isHidden = p == nil
-        pending.item.isHidden = p == nil
         for m in actions {  // no Delay while it waits for you
             m.isHidden = !acting || (waiting && m.representedObject as? String == "delay")
         }
         lit = p != nil && !lit
         item.button?.image = lit ? iconLit : icon
         item.button?.contentTintColor = lit ? .systemRed : nil
+    }
+
+    @objc func clockNow(_ sender: NSMenuItem) {
+        if let kind = Kind(rawValue: sender.representedObject as? String ?? "") { scheduler.clockNow(kind) }
     }
 
     @objc func act(_ sender: NSMenuItem) {
@@ -1446,7 +1520,11 @@ func selftest() -> Bool {
         env.freee = fake
         let s = Scheduler(env)
         while i < ticks {
-            if let a = script[i] { a == "demo" ? s.startDemo(.clockIn) : s.act(a) }
+            switch script[i] {
+            case nil: break
+            case "demo": s.startDemo(.clockIn)
+            case let a?: if let kind = Kind(rawValue: a) { s.clockNow(kind) } else { s.act(a) }
+            }
             if let z = sleeps[i] { now += z }
             s.tick()
             if shown == nil, let p = s.pending(now), !p.demo { shown = p.plan.target.timeIntervalSince(now) }
@@ -1478,8 +1556,8 @@ func selftest() -> Bool {
     check(r.punched.isEmpty && has(r.events, "skip from the menu bar"), "skip")
     r = run("delay twice near the window end", from: (8, 15), fraction: 1, script: [2620: "delay", 2630: "delay"])
     check(r.punched == ["clock_in"] && has(r.events, "Clocked in at 09:19"), "delays can run past the window")
-    r = run("clock now from the menu", from: (8, 15), script: [10: "now"])
-    check(r.punched == ["clock_in"] && has(r.events, "Clocked in at 08:15") && !has(r.events, "in 30s"), "clock now")
+    r = run("clock in now from the menu", from: (8, 15), script: [10: "in"])
+    check(r.punched == ["clock_in"] && has(r.events, "Clocked in at 08:15") && !has(r.events, "in 30s"), "clock in now")
     r = run("both times picked in the morning", from: (7, 0), ticks: 5)
     check(r.plans[.clockIn]?.phase == .planned && has(r.events, "auto in: target 08:37:00")
           && r.plans[.clockOut]?.phase == .planned && has(r.events, "auto out: target 18:29:30"),
@@ -1487,6 +1565,16 @@ func selftest() -> Bool {
     r = run("a whole day from the morning", from: (7, 0), ticks: 12 * 3600)
     check(r.punched == ["clock_in", "clock_out"] && has(r.events, "Clocked in at 08:37") && has(r.events, "Clocked out at 18:29"),
           "clocks in and out at the times picked in the morning")
+    r = run("clock in now before the window", from: (7, 0), ticks: 9000, script: [10: "in"])
+    check(r.punched == ["clock_in"] && has(r.events, "Clocked in at 07:00") && !has(r.events, "in 30s")
+          && r.plans[.clockOut]?.phase == .planned, "clock in now: no automatic clock in, clock out still planned")
+    r = run("clock out now before the window", from: (17, 0), ticks: 7200, tweak: { $0.types = ["clock_out"] },
+            script: [10: "out"])
+    check(r.punched == ["clock_out"] && has(r.events, "Clocked out at 17:00") && !has(r.events, "Clock out in 30s"),
+          "clock out now: no automatic clock out")
+    r = run("clock out now after midnight", from: (0, 30), ticks: 10, tweak: { $0.base = "2026-11-01"; $0.types = ["clock_out"] },
+            script: [5: "out"])
+    check(r.punched == ["clock_out"] && !has(r.events, "still open"), "clock out now closes yesterday's open shift")
     r = run("the next day", from: (23, 59), ticks: 120, tweak: { $0.types = ["clock_out"] })
     check(r.plans[.clockIn]?.day == "2026-11-03" && r.plans[.clockIn]?.phase == .planned, "a new day picks new times")
     let friday = cal.date(from: DateComponents(year: 2026, month: 11, day: 6))!
@@ -1523,6 +1611,30 @@ func selftest() -> Bool {
     r = run("demo", from: (12, 0), ticks: 60, tweak: { $0.types = ["clock_out"] }, script: [0: "demo"])
     check(r.punched.isEmpty && has(r.events, "Clock in in 30s") && has(r.events, "Demo: would clock in now"),
           "demo counts down and never punches")
+
+    let t837 = at(monday, (h: 8, m: 37))
+    func shown(_ kind: Kind, _ phase: Phase, _ edit: (inout Plan) -> Void = { _ in }) -> String {
+        var p = Plan(day: ymd(monday), end: at(monday, (h: 9, m: 0)), phase: phase, target: t837)
+        edit(&p)
+        return planLine(kind, p, t837 - 27)?.string ?? "none"
+    }
+    let menuLines: [(String, String)] = [
+        (shown(.clockIn, .checking) { $0.target = .distantFuture }, "● Clock in at\t..."),
+        (shown(.clockIn, .planned), "● Clock in at\t08:37"),
+        (shown(.clockIn, .counting) { $0.target += delayStep }, "● Clock in at\t08:47"),
+        (shown(.clockOut, .counting), "● Clocking out\t00:27"),
+        (shown(.clockIn, .waiting), "● Clocking in\twaiting for you"),
+        (shown(.clockIn, .finished) { $0.punched = t837 }, "● Clocked in\t08:37"),
+        (shown(.clockIn, .finished) { $0.note = "missed" }, "● Clock in\tmissed"),
+        (shown(.clockIn, .finished), "none"),
+    ]
+    for (got, want) in menuLines { check(got == want, "menu line \(want.debugDescription)") }
+    check(line("12-02: work day", icon: dayIcon) == line("12-02: work day", icon: dayIcon), "the day line is not redrawn each tick")
+    let clockedIn: Punch = (type: "clock_in", at: t837), clockedOut: Punch = (type: "clock_out", at: t837 + 36000)
+    check(clockNowKind(["clock_in"], []) == .clockIn, "Clock in now before clocking in")
+    check(clockNowKind(["clock_out", "break_begin"], [clockedIn]) == .clockOut, "Clock out now once clocked in")
+    check(clockNowKind(["clock_in"], [clockedIn, clockedOut]) == nil, "no Clock now once clocked out")
+    check(clockNowKind(["break_end"], [clockedIn]) == nil, "no Clock now on a break")
 
     check((try? callbackResult("/callback?code=abc&state=s1", state: "s1")?.get()) == "abc", "callback: code")
     check(callbackResult("/callback?code=abc&state=other", state: "s1").map { (try? $0.get()) == nil } == true,
