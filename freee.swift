@@ -440,7 +440,7 @@ func dayLabel(_ wr: [String: Any], _ day: Date) -> String {
 
 // MARK: - Scheduler
 
-enum Phase { case checking, counting, waiting, punching, finished }
+enum Phase { case checking, planned, counting, waiting, punching, finished }
 
 struct Plan {
     var day: String  // the date it is for; a new date starts over
@@ -504,12 +504,16 @@ final class Scheduler {
 
     func step(_ kind: Kind, _ now: Date) {
         guard var p = plans[kind], p.day == ymd(now) else {
-            let start = at(now, kind.window.start)
-            guard !cal.isDateInWeekend(now), now >= start else { return }
+            plans[kind] = nil
+            guard !cal.isDateInWeekend(now) else { return }
             plans[kind] = Plan(day: ymd(now), end: at(now, kind.window.end))
-            return consider(kind, start: start)
+            return decide(kind)
         }
         switch p.phase {
+        case .planned where now >= at(now, kind.window.start):
+            p.phase = .checking
+            plans[kind] = p
+            consider(kind)
         case .counting:
             let left = p.target.timeIntervalSince(now)
             if now >= p.end {
@@ -543,11 +547,30 @@ final class Scheduler {
         }
     }
 
-    // first look at a clock in/out today: working day? anything to punch? then pick the time
-    func consider(_ kind: Kind, start: Date) {
-        let freee = env.freee, today = env.now(), name = kind.rawValue
+    // the day's first look, at midnight or the first wake after it: a working day? then pick the time the menu shows
+    func decide(_ kind: Kind) {
+        let freee = env.freee, today = env.now(), day = ymd(today), name = kind.rawValue
+        env.api({ try freee.workRecord(today) }) { [self] r in
+            guard var p = plans[kind], p.day == day, p.phase == .checking else { return }
+            switch r {
+            case .success(let wr):
+                if let why = dayBlock(wr, kind) { return skipDay(kind, why) }
+            case .failure(let e):
+                env.log("auto \(name): \(e); checking again when the window starts")
+            }
+            let now = env.now()
+            p.target = pick(from: max(now, at(now, kind.window.start)), to: p.end)
+            p.phase = .planned
+            plans[kind] = p
+            env.log("auto \(name): target \(fmt(p.target, "HH:mm:ss"))")
+        }
+    }
+
+    // when the window starts: still a working day, anything to punch? then count down to the time picked
+    func consider(_ kind: Kind) {
+        let freee = env.freee, today = env.now(), day = ymd(today), name = kind.rawValue
         env.api({ try (freee.workRecord(today), freee.available()) }) { [self] r in
-            guard var p = plans[kind], p.phase == .checking else { return }
+            guard var p = plans[kind], p.day == day, p.phase == .checking else { return }
             let now = env.now()
             switch r {
             case .failure(let e):
@@ -556,9 +579,8 @@ final class Scheduler {
             case .success(let got):
                 let (wr, av) = got
                 if let why = dayBlock(wr, kind) {
-                    (why.hasSuffix("by hand") ? env.notify : env.log)("auto \(name) skipped: \(why)")
-                    finish(kind)
-                } else if av.baseDate != ymd(now) {
+                    skipDay(kind, why)
+                } else if av.baseDate != day {
                     env.notify(openShift(kind, av.baseDate))
                     finish(kind)
                 } else if !av.types.contains(kind.type) {
@@ -567,14 +589,24 @@ final class Scheduler {
                 } else if now >= p.end {
                     late(kind, now)  // the Mac was asleep or off for the whole window
                 } else {
-                    let lo = max(now, start)
-                    p.target = lo + env.random(max(0, p.end.timeIntervalSince(lo) - 60))
+                    if p.target <= now {  // asleep at the time picked
+                        p.target = pick(from: now, to: p.end)
+                        env.log("auto \(name): target \(fmt(p.target, "HH:mm:ss"))")
+                    }
                     p.phase = .counting
                     plans[kind] = p
-                    env.log("auto \(name): target \(fmt(p.target, "HH:mm:ss"))")
                 }
             }
         }
+    }
+
+    // a random time from `lo` to a minute before `end`
+    func pick(from lo: Date, to end: Date) -> Date { lo + env.random(max(0, end.timeIntervalSince(lo) - 60)) }
+
+    func skipDay(_ kind: Kind, _ why: String) {
+        let byHand = why.hasSuffix("by hand")
+        (byHand ? env.notify : env.log)("auto \(kind.rawValue) skipped: \(why)")
+        finish(kind)
     }
 
     // the latest a late clock in/out may happen: clock in not once clock out is due, clock out by midnight
@@ -617,6 +649,7 @@ final class Scheduler {
             case .success(.notice(let msg)): env.notify(msg)
             case .failure(let e): env.notify("auto \(name) failed: \(e)")
             }
+            guard plans[kind]?.day == today else { return }  // the day turned meanwhile
             finish(kind)
         }
     }
@@ -1322,7 +1355,10 @@ final class FakeFreee: Freee {
     init(now: @escaping () -> Date) { self.now = now }
     func workRecord(_ day: Date) throws -> [String: Any] { record }
     func available() throws -> (types: [String], baseDate: String) { (types, base ?? ymd(now())) }
-    func punch(_ type: String, baseDate: String) throws { punched.append(type) }
+    func punch(_ type: String, baseDate: String) throws {
+        punched.append(type)
+        types = type == "clock_in" ? ["clock_out", "break_begin"] : []
+    }
     func punches(_ day: Date) throws -> [Punch] { [] }
 }
 
@@ -1390,7 +1426,8 @@ func selftest() -> Bool {
     func run(_ name: String, on day: Date? = nil, from start: HM, fraction: Double = 0.5, ticks: Int = 4000,
              late: Bool = false, setup: (inout Settings) -> Void = { _ in },
              idle: @escaping (Int) -> Double = { _ in 0 }, tweak: (FakeFreee) -> Void = { _ in },
-             script: [Int: String] = [:], sleeps: [Int: Double] = [:]) -> (events: [String], punched: [String], shown: Double?) {
+             script: [Int: String] = [:], sleeps: [Int: Double] = [:])
+        -> (events: [String], punched: [String], shown: Double?, plans: [Kind: Plan]) {
         settings = Settings()
         settings.lateIn = late
         settings.lateOut = late
@@ -1419,7 +1456,7 @@ func selftest() -> Bool {
         print("  \(name):")
         for e in events { print("    \(e)") }
         print("    punched \(fake.punched)")
-        return (events, fake.punched, shown)
+        return (events, fake.punched, shown, s.plans)
     }
     func has(_ events: [String], _ text: String) -> Bool { events.contains { $0.contains(text) } }
 
@@ -1443,6 +1480,19 @@ func selftest() -> Bool {
     check(r.punched == ["clock_in"] && has(r.events, "Clocked in at 09:19"), "delays can run past the window")
     r = run("clock now from the menu", from: (8, 15), script: [10: "now"])
     check(r.punched == ["clock_in"] && has(r.events, "Clocked in at 08:15") && !has(r.events, "in 30s"), "clock now")
+    r = run("both times picked in the morning", from: (7, 0), ticks: 5)
+    check(r.plans[.clockIn]?.phase == .planned && has(r.events, "auto in: target 08:37:00")
+          && r.plans[.clockOut]?.phase == .planned && has(r.events, "auto out: target 18:29:30"),
+          "clock in and clock out times picked at the start of the day")
+    r = run("a whole day from the morning", from: (7, 0), ticks: 12 * 3600)
+    check(r.punched == ["clock_in", "clock_out"] && has(r.events, "Clocked in at 08:37") && has(r.events, "Clocked out at 18:29"),
+          "clocks in and out at the times picked in the morning")
+    r = run("the next day", from: (23, 59), ticks: 120, tweak: { $0.types = ["clock_out"] })
+    check(r.plans[.clockIn]?.day == "2026-11-03" && r.plans[.clockIn]?.phase == .planned, "a new day picks new times")
+    let friday = cal.date(from: DateComponents(year: 2026, month: 11, day: 6))!
+    r = run("away from Friday's clock out to the weekend", on: friday, from: (18, 0), ticks: 6 * 3600 + 60, late: true,
+            idle: { _ in 9999 }, tweak: { $0.types = ["clock_out"] })
+    check(r.punched.isEmpty && r.plans.isEmpty, "Friday's wait ends at midnight")
     r = run("paid leave", from: (8, 15), ticks: 10, tweak: { $0.record = paidFull })
     check(r.punched.isEmpty && has(r.events, "full-day leave") && !has(r.events, "notify"), "paid leave: quiet skip")
     r = run("morning off", from: (8, 15), ticks: 10, tweak: { $0.record = with(["paid_holidays": [["type": "morning_off"]]]) })
